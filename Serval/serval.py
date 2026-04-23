@@ -8,12 +8,12 @@
  ***************************************************************************/
 
 /***************************************************************************
- *                                                                         *
- *   This program is free software; you can redistribute it and/or modify  *
- *   it under the terms of the GNU General Public License as published by  *
- *   the Free Software Foundation; either version 2 of the License, or     *
- *   (at your option) any later version.                                   *
- *                                                                         *
+ * *
+ * This program is free software; you can redistribute it and/or modify  *
+ * it under the terms of the GNU General Public License as published by  *
+ * the Free Software Foundation; either version 2 of the License, or     *
+ * (at your option) any later version.                                   *
+ * *
  ***************************************************************************/
 """
 
@@ -47,7 +47,7 @@ from qgis.core import (
     QgsSpatialIndex,
     QgsVectorLayer,
 )
-from qgis.gui import (QgsDoubleSpinBox, QgsMapToolEmitPoint, QgsColorButton, QgsExpressionBuilderDialog, )
+from qgis.gui import (QgsDoubleSpinBox, QgsMapToolEmitPoint, QgsColorButton, QgsExpressionBuilderDialog, QgsMapTool)
 
 from .raster_handler import RasterHandler
 from .selection_tool import RasterCellSelectionMapTool
@@ -268,6 +268,27 @@ class Serval(object):
             add_to_toolbar=self.toolbar,
             always_on=True, )
 
+        # --- NEW TOOL: CLONE STAMP ---
+        self.toolbar.addWidget(QLabel(" Brush Width (px):")) 
+        self.clone_radius_sbox = QgsDoubleSpinBox()
+        self.clone_radius_sbox.setMinimum(1)
+        self.clone_radius_sbox.setValue(10) 
+        self.clone_radius_sbox.setDecimals(1)
+        self.toolbar.addWidget(self.clone_radius_sbox)
+
+        self.clone_btn = self.add_action(
+            'draw.svg', 
+            text="Clone Stamp (Right Click: Set Source | Left Click: Drag)",
+            callback=self.activate_clone,
+            add_to_toolbar=self.toolbar,
+            checkable=True, 
+        )
+        
+        self.clone_tool = ServalCloneTool(self.canvas, self)
+        self.clone_tool.setObjectName('ServalCloneTool')
+        self.map_tool_btn[self.clone_tool] = self.clone_btn
+        # ----------------------------------------------------
+
         # Selection Toolbar
 
         line_width_icon = QIcon(icon_path("line_width.svg"))
@@ -405,6 +426,7 @@ class Serval(object):
         self.gom_btn.setChecked(False)
         self.line_select_btn.setChecked(False)
         self.polygon_select_btn.setChecked(False)
+        self.clone_btn.setChecked(False)
 
     def check_active_tool(self, cur_tool):
         self.uncheck_all_btns()
@@ -419,6 +441,11 @@ class Serval(object):
     def activate_probing(self):
         self.mode = 'probe'
         self.canvas.setMapTool(self.probe_tool)
+
+    def activate_clone(self):
+        """Activa la herramienta del tampón de clonar."""
+        self.mode = 'clone'
+        self.canvas.setMapTool(self.clone_tool)
 
     def define_expression(self):
         if not self.selection_tool.selected_geometries:
@@ -871,3 +898,101 @@ class Serval(object):
             return max(org_val, val)
         else:
             return val
+
+class ServalCloneTool(QgsMapTool):
+    def __init__(self, canvas, plugin):
+        super().__init__(canvas)
+        self.plugin = plugin
+        self.setCursor(Qt.CrossCursor)
+        self.is_drawing = False
+        self.offset_x = 0
+        self.offset_y = 0
+        self.origin_source_pt = None
+        self.last_painted_pt = None
+
+    def canvasPressEvent(self, e):
+        if not self.plugin.raster:
+            self.plugin.uc.bar_warn("Select a raster first.", dur=3)
+            return
+
+        ptxy = self.get_pt(e)
+        if not ptxy: return
+
+        if e.button() == Qt.RightButton:
+            self.origin_source_pt = ptxy
+            self.plugin.uc.bar_info("Source set. Left-click and drag.", dur=3)
+
+        elif e.button() == Qt.LeftButton:
+            if not self.origin_source_pt:
+                self.plugin.uc.bar_warn("Set the source first with Right-Click.", dur=3)
+                return
+            
+            self.is_drawing = True
+            self.offset_x = self.origin_source_pt.x() - ptxy.x()
+            self.offset_y = self.origin_source_pt.y() - ptxy.y()
+            self.paint_at(ptxy)
+            self.last_painted_pt = ptxy
+
+    def canvasMoveEvent(self, e):
+        if not self.is_drawing: return
+        ptxy = self.get_pt(e)
+        if not ptxy: return
+
+        dx = ptxy.x() - self.last_painted_pt.x()
+        dy = ptxy.y() - self.last_painted_pt.y()
+        dist = math.sqrt(dx**2 + dy**2)
+        
+        pix_w = self.plugin.raster.rasterUnitsPerPixelX()
+        width_px = self.plugin.clone_radius_sbox.value()
+        
+        min_dist = (width_px * pix_w) * 0.5 
+
+        if dist >= min_dist:
+            self.paint_at(ptxy)
+            self.last_painted_pt = ptxy
+
+    def canvasReleaseEvent(self, e):
+        if e.button() == Qt.LeftButton:
+            self.is_drawing = False
+
+    def get_pt(self, e):
+        pt = self.toMapCoordinates(e.pos())
+        if self.plugin.crs_transform:
+            try:
+                return self.plugin.crs_transform.transform(pt)
+            except Exception:
+                return None
+        return QgsPointXY(pt.x(), pt.y())
+
+    def paint_at(self, ptxy):
+        width_px = int(self.plugin.clone_radius_sbox.value())
+        pix_x = self.plugin.raster.rasterUnitsPerPixelX()
+        pix_y = self.plugin.raster.rasterUnitsPerPixelY()
+
+        half_w = width_px // 2
+
+        for i in range(-half_w, half_w + 1):
+            for j in range(-half_w, half_w + 1):
+                target_x = ptxy.x() + (i * pix_x)
+                target_y = ptxy.y() + (j * pix_y)
+                target_pt = QgsPointXY(target_x, target_y)
+
+                source_x = target_x + self.offset_x
+                source_y = target_y + self.offset_y
+                source_pt = QgsPointXY(source_x, source_y)
+
+                ident_vals = self.plugin.handler.provider.identify(source_pt, QgsRaster.IdentifyFormatValue).results()
+                if not ident_vals: continue
+                source_vals = list(ident_vals.values())
+
+                d_x = pix_x * 0.4
+                d_y = pix_y * 0.4
+                bbox = QgsRectangle(target_x - d_x, target_y - d_y, target_x + d_x, target_y + d_y)
+
+                try:
+                    self.plugin.handler.select([QgsGeometry.fromRect(bbox)], all_touched_cells=True, transform=False)
+                    self.plugin.handler.write_block(source_vals)
+                except Exception:
+                    pass
+
+        self.plugin.raster.triggerRepaint()
